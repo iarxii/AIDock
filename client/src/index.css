@@ -421,3 +421,16 @@ html, body {
   pointer-events: none;
 }
 
+/* Explicit, high-contrast, always-visible placeholder styling for light and dark themes */
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted) !important;
+  opacity: 0.85 !important;
+}
+
+.dark input::placeholder,
+.dark textarea::placeholder {
+  color: #94a3b8 !important; /* crisp, visible slate-400 */
+  opacity: 0.9 !important;
+}
+
