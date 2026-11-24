@@ -1091,21 +1091,49 @@ def logs_cmd(tail, level, search, backend):
 def find_pi_binary() -> Path:
     env_bin = os.getenv("PI_CLI_PATH")
     if env_bin and Path(env_bin).exists():
-        return Path(env_bin)
+        return Path(env_bin).resolve()
 
     bin_name = "pi-cli.exe" if os.name == "nt" else "pi-cli"
-    candidate_paths = [
-        ROOT_DIR.parent / "AI_Codex" / "cli" / "packages" / "coding-agent" / "dist" / bin_name,
-        ROOT_DIR / "bin" / bin_name,
-    ]
-    for candidate in candidate_paths:
-        if candidate.exists():
-            return candidate.absolute()
 
+    # 1. Project-local vendor directory (preferred self-contained distribution)
+    local_vendor_pi = ROOT_DIR / "vendor" / "picodex" / "dist" / bin_name
+    if local_vendor_pi.exists():
+        return local_vendor_pi.resolve()
+
+    # 1b. Check if tarball exists in vendor/ and auto-unpack if picodex folder is missing
+    vendor_dir = ROOT_DIR / "vendor"
+    if vendor_dir.exists():
+        tarballs = sorted(vendor_dir.glob("picodex-coding-agent-*.tgz"), reverse=True) + list(vendor_dir.glob("*.tgz"))
+        if tarballs:
+            target_extract = vendor_dir / "picodex"
+            if not local_vendor_pi.exists():
+                console.print(f"[cyan]Unpacking PiCodex agent tarball ({tarballs[0].name})...[/]")
+                import tarfile
+                target_extract.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(tarballs[0], "r:gz") as tar:
+                    for member in tar.getmembers():
+                        parts = Path(member.name).parts
+                        if len(parts) > 1 and parts[0] == "package":
+                            member.name = str(Path(*parts[1:]))
+                            tar.extract(member, target_extract)
+                if local_vendor_pi.exists():
+                    return local_vendor_pi.resolve()
+
+    # 2. Local bin directory
+    local_bin = ROOT_DIR / "bin" / bin_name
+    if local_bin.exists():
+        return local_bin.resolve()
+
+    # 3. Fallback: Distant AI_Codex project repository
+    distant_pi = ROOT_DIR.parent / "AI_Codex" / "cli" / "packages" / "coding-agent" / "dist" / bin_name
+    if distant_pi.exists():
+        return distant_pi.resolve()
+
+    # 4. Fallback: System PATH
     import shutil
     sys_path = shutil.which("pi-cli") or shutil.which("pi-cli.exe")
     if sys_path:
-        return Path(sys_path)
+        return Path(sys_path).resolve()
 
     return None
 
@@ -1133,8 +1161,24 @@ def agent_cmd(args):
     env["AICODEX_HOME"] = global_home
     env["AICODEX_LOCAL_CACHE"] = local_cache
 
+    # Critical: Determine PI_PACKAGE_DIR so Pi Codex locates its theme files (dark.json) and modules
+    # regardless of the current working directory
+    pkg_dir = None
+    if (pi_bin.parent / "package.json").exists():
+        pkg_dir = pi_bin.parent
+    elif (pi_bin.parent.parent / "package.json").exists():
+        pkg_dir = pi_bin.parent.parent
+    elif (ROOT_DIR / "vendor" / "picodex" / "package.json").exists():
+        pkg_dir = ROOT_DIR / "vendor" / "picodex"
+
+    if pkg_dir:
+        env["PI_PACKAGE_DIR"] = str(pkg_dir.resolve())
+
     cmd = [str(pi_bin)] + list(args)
     console.print(f"[bold blue]Spawning Pi-CLI Agent:[/] {' '.join(cmd)}")
+    console.print(f"  [cyan]Executable:[/] {pi_bin}")
+    if pkg_dir:
+        console.print(f"  [cyan]PI_PACKAGE_DIR:[/] {pkg_dir.resolve()}")
     console.print(f"  [cyan]AICODEX_HOME:[/] {global_home}")
     console.print(f"  [cyan]AICODEX_LOCAL_CACHE:[/] {local_cache}\n")
 
