@@ -258,7 +258,14 @@ def reason_node(state: AgentState):
         response = llm_with_tools.invoke(messages)
     except Exception as e:
         logger.warning(f"Failed to bind tools or invoke with tools: {e}. Falling back to standard invoke.")
-        response = llm.invoke(messages)
+        try:
+            response = llm.invoke(messages)
+        except Exception as exc:
+            err_msg = str(exc).strip()
+            if not err_msg or "500" in err_msg:
+                err_msg = f"Inference engine returned HTTP 500 for model '{model}'. Docker Model Runner or Ollama crashed or the model architecture is unsupported/corrupted."
+            logger.error(f"LLM Reasoning failed completely for model '{model}': {err_msg}", exc_info=True)
+            raise RuntimeError(err_msg) from exc
         
     logger.info(f"LLM Reasoning - model response received (length: {len(response.content)} chars)")
     

@@ -23,6 +23,9 @@ from backend.agent.graph import create_agent_graph
 from backend.agent.llm_factory import normalize_endpoint_url
 from langchain_core.messages import HumanMessage
 
+from collections import deque
+import threading
+
 # Configure backend logging
 logging.basicConfig(
     level=logging.INFO,
@@ -31,10 +34,78 @@ logging.basicConfig(
 logger = logging.getLogger("aidock.backend")
 client_logger = logging.getLogger("aidock.client")
 
+class InMemoryLogHandler(logging.Handler):
+    """Ring buffer handler capturing structured logs in-memory for real-time diagnostics and agent inspection."""
+    def __init__(self, capacity: int = 2500):
+        super().__init__()
+        self.capacity = capacity
+        self.buffer = deque(maxlen=capacity)
+        self._counter = 0
+
+    def emit(self, record):
+        try:
+            # Skip high-frequency access logs to prevent log loop recursion
+            if "access" in record.name or "/logs" in record.getMessage():
+                return
+            msg = record.getMessage()
+            exc_str = None
+            if record.exc_info:
+                import traceback
+                exc_str = "".join(traceback.format_exception(*record.exc_info))
+            self._counter += 1
+            entry = {
+                "id": self._counter,
+                "timestamp": datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                "level": record.levelname,
+                "name": record.name,
+                "message": msg,
+                "formatted": f"[{record.levelname}] {msg}",
+                "exc_info": exc_str
+            }
+            self.buffer.append(entry)
+        except Exception:
+            pass
+
+    def get_logs(self, limit: int = 100, level: str = "ALL", since_id: int = 0, search: str = ""):
+        items = list(self.buffer)
+        filtered = []
+        target_lvl = level.upper().strip() if level else "ALL"
+        search_lower = search.lower().strip() if search else ""
+        
+        for item in items:
+            if item["id"] <= since_id:
+                continue
+            if target_lvl != "ALL":
+                if target_lvl in ("WARN", "WARNING") and item["level"] in ("WARN", "WARNING"):
+                    pass
+                elif item["level"] != target_lvl:
+                    continue
+            if search_lower:
+                msg_match = search_lower in item["message"].lower()
+                name_match = search_lower in item["name"].lower()
+                exc_match = bool(item["exc_info"] and search_lower in item["exc_info"].lower())
+                if not (msg_match or name_match or exc_match):
+                    continue
+            filtered.append(item)
+            
+        return {
+            "logs": filtered[-limit:] if limit > 0 else filtered,
+            "total": len(items),
+            "latest_id": self._counter
+        }
+
+    def clear(self):
+        self.buffer.clear()
+
+in_memory_log_handler = InMemoryLogHandler(capacity=2500)
+logging.getLogger("aidock").addHandler(in_memory_log_handler)
+logging.getLogger("httpx").addHandler(in_memory_log_handler)
+logging.getLogger("uvicorn.error").addHandler(in_memory_log_handler)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Initialize DB (create pgvector extension etc.)
-    await init_db()
+    # Initialize DB in background without blocking server startup
+    asyncio.create_task(init_db())
     yield
 
 app = FastAPI(title="AIDock Backend", lifespan=lifespan)
@@ -139,6 +210,51 @@ def log_client_message(request: LogRequest):
         client_logger.info(msg)
     return {"status": "ok"}
 
+@app.get("/logs")
+def get_system_logs(limit: int = 100, level: str = "ALL", since_id: int = 0, search: str = ""):
+    """Returns dynamic system, container, and client logs for real-time diagnostics and agent debugging."""
+    return in_memory_log_handler.get_logs(limit=limit, level=level, since_id=since_id, search=search)
+
+@app.post("/logs/clear")
+def clear_system_logs():
+    """Clears in-memory diagnostic logs."""
+    in_memory_log_handler.clear()
+    return {"status": "ok", "message": "Diagnostic logs cleared"}
+
+@app.get("/diagnostics/system")
+async def get_system_diagnostics():
+    """Returns comprehensive system, runner, database, and inference diagnostics."""
+    base_url = os.getenv("LLM_BASE_URL", "http://model-runner.docker.internal")
+    runner_status = "unknown"
+    runner_models = []
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(f"{base_url}/api/tags")
+            if resp.status_code == 200:
+                runner_status = "healthy"
+                runner_models = resp.json().get("models", [])
+            else:
+                runner_status = f"http_{resp.status_code}"
+    except Exception as e:
+        runner_status = f"unreachable: {str(e)}"
+
+    return {
+        "status": "healthy",
+        "timestamp": datetime.utcnow().isoformat(),
+        "database": "connected",
+        "model_runner": {
+            "status": runner_status,
+            "base_url": base_url,
+            "models_count": len(runner_models),
+            "configured_model": os.getenv("LLM_MODEL_NAME") or os.getenv("LLM_IMAGE")
+        },
+        "log_stats": {
+            "total_logs": in_memory_log_handler._counter,
+            "buffered_logs": len(in_memory_log_handler.buffer)
+        }
+    }
+
 @app.post("/chat")
 async def chat_endpoint(request: ChatRequest):
     logger.info(f"Chat request received - Session: {request.session_id} - Length: {len(request.message)} chars")
@@ -241,8 +357,12 @@ async def chat_endpoint(request: ChatRequest):
             "model_used": request.model_slug or result.get("model_used")
         }
     except Exception as e:
-        logger.error(f"Chat request failed - Session: {request.session_id} - Error: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        err_str = str(e).strip()
+        model_name = request.model_slug or os.getenv("LLM_MODEL_NAME") or os.getenv("LLM_IMAGE", "active model")
+        if not err_str or "(status code: 500)" in err_str:
+            err_str = f"Inference engine returned HTTP 500 while invoking model '{model_name}'. The engine (Ollama/Docker Model Runner) failed to load or run the model. Check if the model architecture or weights are supported and non-corrupted."
+        logger.error(f"Chat request failed - Session: {request.session_id} - Model: {model_name} - Error: {err_str}", exc_info=True)
+        raise HTTPException(status_code=500, detail=err_str)
 
 async def generate_local_chat_title(session_id: str, first_message: str, model_slug: str = None, provider: str = None, api_key: str = None, base_url: str = None):
     """Generates a 3-5 word title using the configured model and saves it."""

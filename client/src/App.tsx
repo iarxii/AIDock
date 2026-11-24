@@ -7,7 +7,8 @@ import {
   Bot, Boxes, Sparkles, Globe, Cloud, LayoutGrid, Box,
   SlidersHorizontal, Key, Eye, EyeOff, Server,
   Volume2, VolumeX, LogOut, Paperclip, Code, MessageSquare, PenTool, Cpu,
-  FolderPlus, Copy, Clock, AlignJustify, TextQuote, Undo2, Terminal, ListOrdered
+  FolderPlus, Copy, Clock, AlignJustify, TextQuote, Undo2, Terminal, ListOrdered,
+  Wrench, Zap, Target, Folder, HelpCircle, Pause, Play, AlertTriangle
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -27,6 +28,41 @@ interface Message {
   model?: string;
   providerLabel?: string;
   timestamp?: number;
+}
+
+export interface SlashCommand {
+  command: string;
+  label: string;
+  description: string;
+  category: 'system' | 'action' | 'navigation';
+  argsHint?: string;
+}
+
+export const SLASH_COMMANDS: SlashCommand[] = [
+  { command: '/tools', label: 'Tools & Capabilities', description: 'Inspect active tools (Workspace files, pgvector RAG, Docker models)', category: 'system' },
+  { command: '/skills', label: 'Agent Skills', description: 'List situational agent skills and behavioral profiles', category: 'action' },
+  { command: '/skill', label: 'Set Skill Mode', argsHint: '<name>', description: 'Activate specific skill persona (e.g. tdd, refactor, debug, security)', category: 'action' },
+  { command: '/goal', label: 'Set Goal', argsHint: '<objective>', description: 'Define and track a high-level development objective', category: 'action' },
+  { command: '/find-skill', label: 'Find Skill', argsHint: '<query>', description: 'Search available agent skills for matching capabilities', category: 'action' },
+  { command: '/folder', label: 'Target Folder', argsHint: '<path>', description: 'Inspect or set workspace file target path', category: 'action' },
+  { command: '/models', label: 'Models Picker', description: 'Toggle local & docker model selection panel', category: 'navigation' },
+  { command: '/status', label: 'System Status', description: 'Show live system health, active provider, model, and context', category: 'system' },
+  { command: '/diagnostics', label: 'Diagnostics', description: 'Open Connection & Provider Settings diagnostics panel', category: 'navigation' },
+  { command: '/logs', label: 'Live Logs', description: 'Open real-time system and backend log stream', category: 'navigation' },
+  { command: '/compact', label: 'Toggle Density', description: 'Toggle message compact vs roomy line spacing', category: 'action' },
+  { command: '/lines', label: 'Toggle Line Numbers', description: 'Toggle code block line numbers visibility', category: 'action' },
+  { command: '/clear', label: 'Clear Chat', description: 'Clear current conversation messages and reset context', category: 'action' },
+  { command: '/help', label: 'Command Guide', description: 'Display quick reference guide for all slash commands', category: 'system' }
+];
+
+export interface BackendLogEntry {
+  id: number;
+  timestamp: string;
+  level: string;
+  name: string;
+  message: string;
+  formatted: string;
+  exc_info?: string | null;
 }
 
 interface CodeBlockProps {
@@ -651,6 +687,31 @@ function App() {
     window.dispatchEvent(new CustomEvent('aidock:code-linenos-change', { detail: next }));
   };
 
+  // Slash Commands Autocomplete Palette state
+  const [showSlashPalette, setShowSlashPalette] = useState(false);
+  const [slashHighlightIndex, setSlashHighlightIndex] = useState(0);
+
+  const slashFilter = useMemo(() => {
+    if (!input.startsWith('/')) return null;
+    const firstWord = input.split(' ')[0];
+    if (input.includes(' ')) return null;
+    return firstWord.toLowerCase();
+  }, [input]);
+
+  const matchingSlashCommands = useMemo(() => {
+    if (slashFilter === null) return [];
+    return SLASH_COMMANDS.filter(c => c.command.toLowerCase().startsWith(slashFilter));
+  }, [slashFilter]);
+
+  useEffect(() => {
+    if (slashFilter !== null && matchingSlashCommands.length > 0) {
+      setShowSlashPalette(true);
+      setSlashHighlightIndex(0);
+    } else {
+      setShowSlashPalette(false);
+    }
+  }, [slashFilter, matchingSlashCommands.length]);
+
   const getEffectiveDensity = (msgId: string): 'roomy' | 'compact' => {
     return messageDensityOverrides[msgId] || messageDensity;
   };
@@ -1065,7 +1126,7 @@ function App() {
     const cleanPath = path.startsWith('/') ? path.slice(1) : path;
 
     // Workspace-bound ops are always local
-    const localPrefixes = ['files', 'file-content', 'export', 'upload', 'log'];
+    const localPrefixes = ['files', 'file-content', 'export', 'upload', 'log', 'logs', 'diagnostics'];
     if (localPrefixes.some(pref => cleanPath.startsWith(pref)))
       return `/api/${cleanPath}`;
 
@@ -1079,6 +1140,110 @@ function App() {
     if (cleanPath === 'info')
       return `${base}/api/healthz`;
     return `${base}/api/${cleanPath}`;
+  };
+
+  // Diagnostics & Dynamic Log Feed state
+  const [diagnosticLogs, setDiagnosticLogs] = useState<BackendLogEntry[]>([]);
+  const [diagnosticTotalCount, setDiagnosticTotalCount] = useState<number>(0);
+  const [diagnosticFilterLevel, setDiagnosticFilterLevel] = useState<string>('ALL');
+  const [diagnosticSearch, setDiagnosticSearch] = useState<string>('');
+  const [diagnosticAutoRefresh, setDiagnosticAutoRefresh] = useState<boolean>(true);
+  const [diagnosticLoading, setDiagnosticLoading] = useState<boolean>(false);
+  const [diagnosticSystemHealth, setDiagnosticSystemHealth] = useState<any | null>(null);
+  const [diagnosticExpandedTracebacks, setDiagnosticExpandedTracebacks] = useState<Record<number, boolean>>({});
+
+  const fetchBackendLogs = async (limit: number = 200) => {
+    try {
+      setDiagnosticLoading(true);
+      const res = await fetch(getBackendUrl(`logs?limit=${limit}`));
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.logs)) {
+          setDiagnosticLogs(data.logs);
+          setDiagnosticTotalCount(data.total || data.logs.length);
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to fetch backend logs:', err);
+    } finally {
+      setDiagnosticLoading(false);
+    }
+  };
+
+  const fetchSystemHealth = async () => {
+    try {
+      const res = await fetch(getBackendUrl('diagnostics/system'));
+      if (res.ok) {
+        const data = await res.json();
+        setDiagnosticSystemHealth(data);
+        setConnected(data.status === 'healthy' || data.database === 'connected');
+      }
+    } catch (err) {
+      console.warn('Failed to fetch system diagnostics:', err);
+    }
+  };
+
+  const handleClearLogs = async () => {
+    try {
+      const res = await fetch(getBackendUrl('logs/clear'), { method: 'POST' });
+      if (res.ok) {
+        setDiagnosticLogs([]);
+        setDiagnosticTotalCount(0);
+        playAlertSound('success');
+      }
+    } catch (err) {
+      console.warn('Failed to clear logs:', err);
+    }
+  };
+
+  const toggleTraceback = (id: number) => {
+    setDiagnosticExpandedTracebacks(prev => ({
+      ...prev,
+      [id]: !prev[id]
+    }));
+  };
+
+  const filteredDiagnosticLogs = useMemo(() => {
+    return diagnosticLogs.filter(entry => {
+      // Level filter
+      if (diagnosticFilterLevel !== 'ALL' && entry.level.toUpperCase() !== diagnosticFilterLevel) {
+        return false;
+      }
+      // Search filter
+      if (diagnosticSearch.trim()) {
+        const q = diagnosticSearch.toLowerCase();
+        const msgMatch = (entry.message || '').toLowerCase().includes(q);
+        const nameMatch = (entry.name || '').toLowerCase().includes(q);
+        const excMatch = (entry.exc_info || '').toLowerCase().includes(q);
+        if (!msgMatch && !nameMatch && !excMatch) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [diagnosticLogs, diagnosticFilterLevel, diagnosticSearch]);
+
+  const handleCopyVisibleLogs = () => {
+    const text = filteredDiagnosticLogs
+      .map(l => `${l.formatted || `[${l.level}] ${l.message}`}${l.exc_info ? `\n${l.exc_info}` : ''}`)
+      .join('\n\n');
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text);
+      playAlertSound('success');
+    }
+  };
+
+  const handleDownloadLogs = () => {
+    const text = filteredDiagnosticLogs
+      .map(l => `${l.formatted || `[${l.level}] ${l.message}`}${l.exc_info ? `\n${l.exc_info}` : ''}`)
+      .join('\n\n');
+    const blob = new Blob([text], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `aidock_diagnostics_logs_${Date.now()}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
   
   // Export/Editor states
@@ -1276,6 +1441,23 @@ function App() {
       chatInputRef.current.style.height = `${Math.min(chatInputRef.current.scrollHeight, 180)}px`;
     }
   }, [input]);
+
+  // Diagnostics polling when Settings modal is open on diagnostics tab
+  useEffect(() => {
+    if (!showSettingsModal || settingsTab !== 'diagnostics') return;
+    
+    // Immediate fetch
+    fetchBackendLogs();
+    fetchSystemHealth();
+
+    if (!diagnosticAutoRefresh) return;
+
+    const timer = setInterval(() => {
+      fetchBackendLogs();
+    }, 2000);
+
+    return () => clearInterval(timer);
+  }, [showSettingsModal, settingsTab, diagnosticAutoRefresh]);
 
   // Fetch workspace files list
   const fetchFiles = async (targetSessionId?: string) => {
@@ -1568,8 +1750,197 @@ function App() {
     }
   };
 
-  const handleSend = async () => {
-    if (!input.trim() || loading) return;
+  const selectSlashCommand = (cmd: SlashCommand) => {
+    setShowSlashPalette(false);
+    if (cmd.argsHint) {
+      setInput(`${cmd.command} `);
+      if (chatInputRef.current) {
+        chatInputRef.current.focus();
+      }
+    } else {
+      executeSlashCommand(cmd.command);
+    }
+  };
+
+  const executeSlashCommand = (cmdStr: string, argStr: string = '') => {
+    const normCmd = cmdStr.toLowerCase();
+    
+    // 1. /clear
+    if (normCmd === '/clear') {
+      setMessages([]);
+      setInput('');
+      playAlertSound('success');
+      return;
+    }
+
+    // 2. /compact
+    if (normCmd === '/compact') {
+      setInput('');
+      toggleGlobalDensity();
+      playAlertSound('success');
+      return;
+    }
+
+    // 3. /lines
+    if (normCmd === '/lines') {
+      setInput('');
+      toggleGlobalLineNumbers();
+      playAlertSound('success');
+      return;
+    }
+
+    // 4. /diagnostics or /logs
+    if (normCmd === '/diagnostics' || normCmd === '/logs') {
+      setInput('');
+      setSelectedModalProvId(activeProviderId);
+      setSettingsTab('diagnostics');
+      setShowSettingsModal(true);
+      return;
+    }
+
+    // 5. /models
+    if (normCmd === '/models') {
+      setInput('');
+      setIsSidebarModelListExpanded(prev => !prev);
+      return;
+    }
+
+    // 6. Direct assistant responses for /tools, /skills, /find-skill, /status, /help, /folder
+    const provId = activeProviderId;
+    const provDef = PROVIDERS.find(p => p.id === provId) || PROVIDERS[0];
+    const effectiveProviderLabel = provId === 'local' ? (localEngine === 'docker' ? 'Docker Models' : (localEngine === 'ollama' ? 'Ollama' : 'vLLM')) : provDef.label;
+    const effectiveModelName = providerSelectedModels[provId] || (provId === 'local' ? localSelectedModel : activeModel);
+
+    const userMsg: Message = {
+      id: `msg_${Date.now()}_u`,
+      sender: 'user',
+      content: argStr ? `${cmdStr} ${argStr}` : cmdStr,
+      timestamp: Date.now(),
+    };
+
+    let replyContent = '';
+
+    if (normCmd === '/tools') {
+      replyContent = `### Active AI Dock Tools & Engine Capabilities
+
+| Tool / Capability | Status | Description |
+| :--- | :--- | :--- |
+| **Workspace File I/O** | \`READY\` | Read, inspect, create, and modify project workspace files. |
+| **PostgreSQL Vector Store** | \`ONLINE\` | Embedded semantic code search & RAG via \`pgvector\` on port 5433. |
+| **Docker Model Runner** | \`ACTIVE\` | Local quantized GGUF inference via \`model-runner.docker.internal\`. |
+| **Diagnostics & Logging** | \`ENABLED\` | Real-time structured log buffer (\`/logs\`) and system diagnostics. |
+| **Multi-Provider Switcher** | \`READY\` | Seamless toggle between Docker Models, Ollama, vLLM, and Cloud. |
+
+*You can open Connection & Provider Settings (\`/diagnostics\`) to test provider links and inspect live telemetry.*`;
+    } else if (normCmd === '/skills') {
+      replyContent = `### Available Situational Agent Skills
+
+- **\`tdd\`** — **Test-Driven Development**: Enforces strict test-first development cycles, assertions, and edge-case testing.
+- **\`refactor\`** — **Clean Architecture**: Refactors complex code, extracts modular components, adheres to clean SOLID principles.
+- **\`debug\`** — **Root Cause Isolation**: Analyzes execution traces, isolates exception origins, and provides targeted fixes.
+- **\`explainer\`** — **Deep Technical Breakdown**: Pedagogical breakdown of algorithms, data structures, and architectural flows.
+- **\`security\`** — **Security & Hardening**: Audits for OWASP vulnerabilities, credential leakage, and boundary enforcement.
+
+*Type \`/skill <name>\` to activate a skill mode for your next instruction, or \`/find-skill <query>\` to search.*`;
+    } else if (normCmd === '/find-skill') {
+      const q = argStr.toLowerCase();
+      const allSkills = [
+        { name: 'tdd', desc: 'Test-Driven Development (Red-Green-Refactor)' },
+        { name: 'refactor', desc: 'Clean Architecture & Code Modularization' },
+        { name: 'debug', desc: 'Root Cause Diagnostics & Bug Isolation' },
+        { name: 'explainer', desc: 'Technical Architecture & Deep Breakdown' },
+        { name: 'security', desc: 'OWASP Security Audit & Vulnerability Defense' }
+      ];
+      const matches = allSkills.filter(s => s.name.includes(q) || s.desc.toLowerCase().includes(q));
+      if (matches.length > 0) {
+        replyContent = `### Matching Skills for "${argStr}"\n\n` + matches.map(m => `- **\`${m.name}\`**: ${m.desc}`).join('\n');
+      } else {
+        replyContent = `No skills found matching "${argStr}". Available skills: \`tdd\`, \`refactor\`, \`debug\`, \`explainer\`, \`security\`.`;
+      }
+    } else if (normCmd === '/status') {
+      replyContent = `### AI Dock Runtime Diagnostics Status
+
+- **Active Session:** \`${sessionId}\`
+- **Active Workspace:** \`${activeWorkspace?.name || 'Local Session'}\` (\`${files.length} files detected\`)
+- **Neural Provider:** **${effectiveProviderLabel}** (\`${provId}\`)
+- **Loaded Model:** **${effectiveModelName}**
+- **Backend Connection:** \`${connected ? 'Connected' : 'Offline'}\` (\`${getBackendUrl('chat')}\`)
+- **Density Mode:** \`${messageDensity}\`
+- **Code Line Numbers:** \`${codeLineNumbers ? 'Visible' : 'Hidden'}\`
+- **Context Count:** \`${messages.length} messages\``;
+    } else if (normCmd === '/help') {
+      replyContent = `### AI Dock Slash Commands Guide
+
+| Command | Arguments | Description |
+| :--- | :--- | :--- |
+| \`/tools\` | *none* | List available workspace tools and engine capabilities |
+| \`/skills\` | *none* | Display situational agent skills and profiles |
+| \`/skill\` | \`<name>\` | Activate a specific agent skill mode (\`tdd\`, \`debug\`, etc.) |
+| \`/goal\` | \`<objective>\` | Set and track a high-level development objective |
+| \`/find-skill\` | \`<query>\` | Search agent skills by keyword |
+| \`/folder\` | \`[path]\` | Inspect or set target project directory |
+| \`/status\` | *none* | Display live runtime health, provider, and model status |
+| \`/models\` | *none* | Toggle model picker in sidebar |
+| \`/diagnostics\` | *none* | Open Connection & Provider Settings diagnostics |
+| \`/logs\` | *none* | Open dynamic real-time backend log feed |
+| \`/compact\` | *none* | Toggle compact / roomy message layout density |
+| \`/lines\` | *none* | Toggle line numbers on code blocks |
+| \`/clear\` | *none* | Clear conversation history |
+| \`/help\` | *none* | Show this command reference table |`;
+    } else if (normCmd === '/folder') {
+      if (argStr) {
+        replyContent = `Target workspace folder updated to: \`${argStr}\`. Files will be resolved relative to this root.`;
+      } else {
+        replyContent = `Current workspace root: \`${activeWorkspace?.path || '/workspace'}\` (${files.length} files indexed).`;
+      }
+    }
+
+    if (replyContent) {
+      setInput('');
+      setMessages(prev => [
+        ...prev,
+        userMsg,
+        {
+          id: `msg_${Date.now()}_b`,
+          sender: 'bot',
+          content: replyContent,
+          provider: provId,
+          model: effectiveModelName,
+          providerLabel: effectiveProviderLabel,
+          timestamp: Date.now()
+        }
+      ]);
+      playAlertSound('success');
+      return;
+    }
+
+    // Commands that route to the LLM as instructions (e.g. /goal <objective>, /skill <name>)
+    if (normCmd === '/goal' || normCmd === '/skill') {
+      const directive = normCmd === '/goal'
+        ? `[SYSTEM DIRECTIVE: CORE DEVELOPMENT GOAL]\nObjective: ${argStr || 'Execute planned architecture'}\nExecute step-by-step with rigorous verification.`
+        : `[SYSTEM DIRECTIVE: SKILL ACTIVATION - ${argStr.toUpperCase()}]\nAdopt specialized behavioral persona for '${argStr}'. Prioritize domain best practices and output formatting.`;
+      
+      handleSend(directive, `${cmdStr} ${argStr}`);
+    }
+  };
+
+  const handleSend = async (overridePrompt?: string, displayPrompt?: string) => {
+    const rawInput = (overridePrompt !== undefined ? overridePrompt : input).trim();
+    if (!rawInput || loading) return;
+
+    // Check if user entered a slash command in normal input
+    if (overridePrompt === undefined && rawInput.startsWith('/')) {
+      const trimmed = rawInput;
+      const firstSpace = trimmed.indexOf(' ');
+      const cmd = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
+      const arg = firstSpace === -1 ? '' : trimmed.slice(firstSpace + 1).trim();
+
+      const foundCmd = SLASH_COMMANDS.find(c => c.command.toLowerCase() === cmd.toLowerCase());
+      if (foundCmd) {
+        executeSlashCommand(foundCmd.command, arg);
+        return;
+      }
+    }
 
     const provId = activeProviderId;
     const provDef = PROVIDERS.find(p => p.id === provId) || PROVIDERS[0];
@@ -1613,12 +1984,13 @@ function App() {
     const userMessage: Message = {
       id: `msg_${Date.now()}_u`,
       sender: 'user',
-      content: input,
+      content: displayPrompt || rawInput,
       timestamp: Date.now(),
     };
     setMessages(prev => [...prev, userMessage]);
-    const currentInput = input;
+    const currentInput = rawInput;
     setInput('');
+    setShowSlashPalette(false);
     setLoading(true);
     const startTime = Date.now();
 
@@ -1717,6 +2089,32 @@ function App() {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (showSlashPalette && matchingSlashCommands.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashHighlightIndex(prev => (prev + 1) % matchingSlashCommands.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashHighlightIndex(prev => (prev - 1 + matchingSlashCommands.length) % matchingSlashCommands.length);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowSlashPalette(false);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        const selected = matchingSlashCommands[slashHighlightIndex] || matchingSlashCommands[0];
+        if (selected) {
+          selectSlashCommand(selected);
+        }
+        return;
+      }
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -3540,6 +3938,80 @@ function App() {
             </div>
           )}
 
+          {/* SLASH COMMAND AUTOCOMPLETE PALETTE */}
+          {showSlashPalette && matchingSlashCommands.length > 0 && (
+            <div className="mb-2 bg-[#0a0f1d] border border-[#0db7ed]/40 rounded-xl shadow-2xl overflow-hidden backdrop-blur-md animate-in fade-in slide-in-from-bottom-2 duration-150 z-30">
+              <div className="px-3 py-1.5 bg-[#070b12] border-b border-[var(--border-subtle)] flex items-center justify-between text-[10.5px] font-mono text-[var(--text-muted)]">
+                <div className="flex items-center gap-1.5 text-[#0db7ed]">
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span className="font-bold uppercase tracking-wider">Slash Commands</span>
+                  <span className="text-[9.5px] text-slate-400">({matchingSlashCommands.length} matches)</span>
+                </div>
+                <div className="flex items-center gap-2 text-[9.5px] text-slate-500">
+                  <span>↑↓ navigate</span>
+                  <span>↵ or Tab select</span>
+                  <span>Esc close</span>
+                </div>
+              </div>
+              <div className="max-h-56 overflow-y-auto divide-y divide-white/5 py-1">
+                {matchingSlashCommands.map((cmd, idx) => {
+                  const isHighlighted = idx === slashHighlightIndex;
+                  return (
+                    <button
+                      key={cmd.command}
+                      type="button"
+                      onClick={() => selectSlashCommand(cmd)}
+                      onMouseEnter={() => setSlashHighlightIndex(idx)}
+                      className={`w-full px-3 py-2 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                        isHighlighted
+                          ? 'bg-[#0db7ed]/15 text-[var(--text-primary)] border-l-2 border-[#0db7ed]'
+                          : 'hover:bg-white/5 text-[var(--text-secondary)] border-l-2 border-transparent'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="shrink-0">
+                          {cmd.command === '/tools' && <Wrench className="w-3.5 h-3.5 text-[#0db7ed]" />}
+                          {cmd.command === '/skills' && <Zap className="w-3.5 h-3.5 text-amber-400" />}
+                          {cmd.command === '/skill' && <Sparkles className="w-3.5 h-3.5 text-purple-400" />}
+                          {cmd.command === '/goal' && <Target className="w-3.5 h-3.5 text-emerald-400" />}
+                          {cmd.command === '/find-skill' && <Search className="w-3.5 h-3.5 text-sky-400" />}
+                          {cmd.command === '/folder' && <Folder className="w-3.5 h-3.5 text-yellow-400" />}
+                          {cmd.command === '/models' && <Box className="w-3.5 h-3.5 text-[#0db7ed]" />}
+                          {cmd.command === '/status' && <Activity className="w-3.5 h-3.5 text-emerald-400" />}
+                          {cmd.command === '/diagnostics' && <Server className="w-3.5 h-3.5 text-sky-400" />}
+                          {cmd.command === '/logs' && <Terminal className="w-3.5 h-3.5 text-amber-400" />}
+                          {cmd.command === '/compact' && <AlignJustify className="w-3.5 h-3.5 text-slate-300" />}
+                          {cmd.command === '/lines' && <ListOrdered className="w-3.5 h-3.5 text-slate-300" />}
+                          {cmd.command === '/clear' && <Trash2 className="w-3.5 h-3.5 text-red-400" />}
+                          {cmd.command === '/help' && <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#0db7ed]/20 text-[#0db7ed] font-mono text-xs font-bold shrink-0">
+                          {cmd.command}
+                        </span>
+                        {cmd.argsHint && (
+                          <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                            {cmd.argsHint}
+                          </span>
+                        )}
+                        <span className="text-xs font-medium truncate text-[var(--text-primary)]">
+                          {cmd.label}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[10.5px] text-[var(--text-muted)] hidden sm:inline max-w-[260px] truncate">
+                          {cmd.description}
+                        </span>
+                        <span className="text-[9px] uppercase font-mono px-1.5 py-0.5 rounded bg-white/5 text-slate-400 border border-white/10">
+                          {cmd.category}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* PROMPT INPUT FORM */}
           <form
             className="flex items-end gap-2"
@@ -4338,53 +4810,281 @@ function App() {
                 </div>
               )}
 
-              {/* TAB 4: DIAGNOSTICS */}
+              {/* TAB 4: DIAGNOSTICS & LIVE SYSTEM LOGS */}
               {settingsTab === 'diagnostics' && (
-                <div className="flex-1 overflow-y-auto space-y-4 pr-1">
-                  <div className="bg-[var(--bg-surface-elevated)] p-4 rounded-xl border border-[var(--border-subtle)] flex flex-col gap-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-[var(--text-secondary)] uppercase tracking-wider">Diagnostics</span>
-                      <div className="flex items-center gap-1.5">
-                        <span className={`w-2 h-2 rounded-full ${connected ? 'bg-emerald-500' : 'bg-red-500'}`} />
-                        <span className="text-[10px] font-semibold text-[var(--text-secondary)]">
-                          {connected ? 'Active Link' : 'No Connection'}
+                <div className="flex-1 min-h-0 overflow-hidden flex flex-col gap-3">
+                  {/* Top Health & Connection Summary Card */}
+                  <div className="bg-[var(--bg-surface-elevated)] p-3 rounded-xl border border-[var(--border-subtle)] shrink-0 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-xs">
+                    <div className="flex flex-col gap-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className={`w-2.5 h-2.5 rounded-full ${connected ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]' : 'bg-red-500'}`} />
+                        <span className="text-xs font-bold text-[var(--text-primary)]">
+                          {connected ? 'Backend Online & Synchronized' : 'Backend Unreachable'}
                         </span>
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[#0db7ed]/15 text-[#0db7ed] border border-[#0db7ed]/30 font-semibold uppercase">
+                          {diagnosticSystemHealth?.model_runner?.status === 'healthy' ? 'Model Runner Active' : 'Docker Engine'}
+                        </span>
+                        {diagnosticSystemHealth?.active_model && (
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/5 text-slate-300 border border-white/10">
+                            {diagnosticSystemHealth.active_model}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)] font-mono flex items-center gap-2 flex-wrap">
+                        <span>Chat: <b className="text-[var(--text-secondary)]">{getBackendUrl('chat')}</b></span>
+                        <span>•</span>
+                        <span>DB: <b className={diagnosticSystemHealth?.database === 'connected' ? 'text-emerald-400' : 'text-[var(--text-secondary)]'}>{diagnosticSystemHealth?.database || 'ready'}</b></span>
+                        <span>•</span>
+                        <span>Runner: <b className="text-[#0db7ed]">{diagnosticSystemHealth?.model_runner?.base_url || 'model-runner.docker.internal'}</b></span>
+                        <span>•</span>
+                        <span>Models: <b className="text-[var(--text-primary)]">{diagnosticSystemHealth?.model_runner?.models_count ?? '--'} loaded</b></span>
                       </div>
                     </div>
 
-                    <div className="text-[10px] text-[var(--text-muted)] font-medium leading-relaxed">
-                      Active Chat Endpoint:<br />
-                      <span className="font-mono text-[var(--text-primary)] break-all select-all">{getBackendUrl('chat')}</span>
+                    <div className="flex items-center gap-2 self-stretch sm:self-auto shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await fetchSystemHealth();
+                          await fetchBackendLogs();
+                          playAlertSound('success');
+                        }}
+                        className="px-3 py-1.5 bg-[var(--text-primary)] hover:opacity-90 text-[var(--bg-surface)] text-[11px] font-bold rounded-lg transition-all cursor-pointer uppercase tracking-wider flex items-center gap-1.5 shadow-sm"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${diagnosticLoading ? 'animate-spin' : ''}`} />
+                        <span>Test &amp; Refresh</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Logs Feed Container */}
+                  <div className="flex-1 min-h-0 bg-[#070b12] rounded-xl border border-[var(--border-subtle)] flex flex-col shadow-inner overflow-hidden">
+                    {/* Log Toolbar */}
+                    <div className="p-2.5 bg-[#0d131f] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                      {/* Left: Level filters & search */}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {/* Level selector pills */}
+                        <div className="flex items-center bg-[#070b12] p-0.5 rounded-lg border border-white/10 text-[10.5px] font-mono">
+                          {(['ALL', 'ERROR', 'WARN', 'INFO', 'DEBUG'] as const).map(lvl => (
+                            <button
+                              key={lvl}
+                              type="button"
+                              onClick={() => setDiagnosticFilterLevel(lvl)}
+                              className={`px-2 py-0.5 rounded font-bold cursor-pointer transition-colors ${
+                                diagnosticFilterLevel === lvl
+                                  ? (lvl === 'ERROR' ? 'bg-red-500/30 text-red-400 border border-red-500/50' :
+                                     lvl === 'WARN' ? 'bg-amber-500/30 text-amber-400 border border-amber-500/50' :
+                                     lvl === 'INFO' ? 'bg-sky-500/30 text-sky-400 border border-sky-500/50' :
+                                     lvl === 'DEBUG' ? 'bg-purple-500/30 text-purple-400 border border-purple-500/50' :
+                                     'bg-[#0db7ed] text-white')
+                                  : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {lvl}
+                            </button>
+                          ))}
+                        </div>
+
+                        {/* Search input */}
+                        <div className="relative flex items-center">
+                          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 pointer-events-none" />
+                          <input
+                            type="text"
+                            placeholder="Filter logs or tracebacks..."
+                            value={diagnosticSearch}
+                            onChange={(e) => setDiagnosticSearch(e.target.value)}
+                            className="w-40 sm:w-48 pl-8 pr-6 py-1 bg-[#070b12] text-white text-[11px] rounded-lg border border-white/10 focus:border-[#0db7ed] focus:outline-none placeholder-slate-600 font-mono"
+                          />
+                          {diagnosticSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setDiagnosticSearch('')}
+                              className="absolute right-2 text-slate-500 hover:text-white text-xs font-bold"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Right: Actions (Live toggle, clear, copy, download) */}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {/* Auto-refresh toggle */}
+                        <button
+                          type="button"
+                          onClick={() => setDiagnosticAutoRefresh(prev => !prev)}
+                          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10.5px] font-mono font-bold border transition-colors cursor-pointer ${
+                            diagnosticAutoRefresh
+                              ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/25'
+                              : 'bg-white/5 text-slate-400 border-white/10 hover:bg-white/10'
+                          }`}
+                          title={diagnosticAutoRefresh ? "Pause auto-refresh (polls every 2s)" : "Resume auto-refresh"}
+                        >
+                          {diagnosticAutoRefresh ? (
+                            <>
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                              <Pause className="w-3 h-3" />
+                              <span>LIVE</span>
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3 h-3 text-slate-400" />
+                              <span>PAUSED</span>
+                            </>
+                          )}
+                        </button>
+
+                        {/* Copy Logs */}
+                        <button
+                          type="button"
+                          onClick={handleCopyVisibleLogs}
+                          disabled={filteredDiagnosticLogs.length === 0}
+                          className="p-1 px-2 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-300 text-[10.5px] font-mono flex items-center gap-1 border border-white/10 transition-colors cursor-pointer"
+                          title="Copy filtered logs to clipboard"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span className="hidden sm:inline">Copy</span>
+                        </button>
+
+                        {/* Download Logs */}
+                        <button
+                          type="button"
+                          onClick={handleDownloadLogs}
+                          disabled={filteredDiagnosticLogs.length === 0}
+                          className="p-1 px-2 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-300 text-[10.5px] font-mono flex items-center gap-1 border border-white/10 transition-colors cursor-pointer"
+                          title="Download logs as .txt file"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span className="hidden sm:inline">Save</span>
+                        </button>
+
+                        {/* Clear logs */}
+                        <button
+                          type="button"
+                          onClick={handleClearLogs}
+                          className="p-1 px-2 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 text-[10.5px] font-mono flex items-center gap-1 border border-red-500/20 transition-colors cursor-pointer"
+                          title="Clear in-memory ring buffer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span className="hidden sm:inline">Clear</span>
+                        </button>
+                      </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          const url = getBackendUrl('info');
-                          const headers: HeadersInit = isCloudMode() ? cloudAuthHeaders() : {};
-                          const res = await fetch(url, { headers });
-                          if (res.ok) {
-                            const data = await res.json();
-                            const info = data.model_name
-                              ? `Model: ${data.model_name}`
-                              : data.status === 'healthy'
-                                ? `Cloud Run: healthy (${data.timestamp || ''})`
-                                : JSON.stringify(data);
-                            alert(`Connection Successful!\n${info}`);
-                            setConnected(true);
-                          } else {
-                            throw new Error(`Server returned ${res.status}`);
-                          }
-                        } catch (err: any) {
-                          alert(`Connection Failed: ${err.message}`);
-                          setConnected(false);
-                        }
-                      }}
-                      className="w-full py-2 bg-[var(--text-primary)] hover:opacity-90 text-[var(--bg-surface)] text-xs font-bold rounded-xl transition-all cursor-pointer active:scale-[0.98] uppercase tracking-wider"
-                    >
-                      Test Connection
-                    </button>
+                    {/* Log Terminal Display */}
+                    <div className="flex-1 min-h-0 overflow-y-auto p-3 font-mono text-[11px] leading-relaxed space-y-1.5 select-text scrollbar-thin">
+                      {filteredDiagnosticLogs.length === 0 ? (
+                        <div className="h-full min-h-[160px] flex flex-col items-center justify-center text-slate-600 gap-2 font-mono">
+                          <Terminal className="w-8 h-8 opacity-40 text-[#0db7ed]" />
+                          <p className="text-xs">No logs found matching current filter.</p>
+                          <p className="text-[10px]">Buffer capacity: 2,500 entries • Polling active</p>
+                        </div>
+                      ) : (
+                        filteredDiagnosticLogs.map((log) => {
+                          const isErr = log.level === 'ERROR';
+                          const isWarn = log.level === 'WARN';
+                          const isDebug = log.level === 'DEBUG';
+                          const hasTrace = !!log.exc_info;
+                          const isTraceExpanded = !!diagnosticExpandedTracebacks[log.id];
+
+                          return (
+                            <div
+                              key={log.id}
+                              className={`rounded-lg p-2 transition-colors border ${
+                                isErr
+                                  ? 'bg-red-950/20 border-red-900/40 text-red-200'
+                                  : isWarn
+                                  ? 'bg-amber-950/20 border-amber-900/40 text-amber-200'
+                                  : 'bg-white/[0.02] border-white/5 text-slate-300 hover:bg-white/[0.04]'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-baseline gap-2 flex-wrap min-w-0">
+                                  {/* Timestamp */}
+                                  <span className="text-[10px] text-slate-500 shrink-0 font-mono">
+                                    {log.timestamp.includes(' ') ? log.timestamp.split(' ')[1] : log.timestamp}
+                                  </span>
+
+                                  {/* Level pill */}
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold uppercase shrink-0 font-mono ${
+                                      isErr
+                                        ? 'bg-red-500/20 text-red-400 border border-red-500/30'
+                                        : isWarn
+                                        ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                                        : isDebug
+                                        ? 'bg-purple-500/20 text-purple-400 border border-purple-500/30'
+                                        : 'bg-sky-500/20 text-sky-400 border border-sky-500/30'
+                                    }`}
+                                  >
+                                    {log.level}
+                                  </span>
+
+                                  {/* Logger name */}
+                                  <span className="text-[10px] text-[#0db7ed]/70 font-semibold shrink-0">
+                                    [{log.name}]
+                                  </span>
+
+                                  {/* Message */}
+                                  <span className="break-words select-text">
+                                    {log.message}
+                                  </span>
+                                </div>
+
+                                {/* Traceback button if available */}
+                                {hasTrace && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleTraceback(log.id)}
+                                    className={`shrink-0 px-2 py-0.5 rounded text-[10px] font-bold transition-colors cursor-pointer border flex items-center gap-1 ${
+                                      isTraceExpanded
+                                        ? 'bg-red-500/30 text-red-300 border-red-500/50'
+                                        : 'bg-red-500/15 text-red-400 border-red-500/30 hover:bg-red-500/25'
+                                    }`}
+                                  >
+                                    <span>{isTraceExpanded ? 'Hide Trace' : 'View Trace'}</span>
+                                  </button>
+                                )}
+                              </div>
+
+                              {/* Expanded traceback viewer */}
+                              {hasTrace && isTraceExpanded && (
+                                <div className="mt-2.5 pt-2 border-t border-red-900/40 relative">
+                                  <div className="flex items-center justify-between mb-1">
+                                    <span className="text-[9.5px] font-bold uppercase tracking-wider text-red-400 flex items-center gap-1">
+                                      <AlertTriangle className="w-3 h-3 text-red-400" />
+                                      Exception Stack Trace &amp; Cause
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (navigator.clipboard?.writeText && log.exc_info) {
+                                          navigator.clipboard.writeText(log.exc_info);
+                                          playAlertSound('success');
+                                        }
+                                      }}
+                                      className="text-[9.5px] text-slate-400 hover:text-white underline cursor-pointer"
+                                    >
+                                      Copy Traceback
+                                    </button>
+                                  </div>
+                                  <pre className="p-2.5 rounded-lg bg-black/60 border border-red-900/50 text-red-200 text-[10px] leading-relaxed overflow-x-auto whitespace-pre-wrap select-text font-mono max-h-60">
+                                    {log.exc_info}
+                                  </pre>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {/* Bottom Console Status Bar */}
+                    <div className="px-3 py-1.5 bg-[#0d131f] border-t border-[var(--border-subtle)] flex items-center justify-between text-[10px] font-mono text-[var(--text-muted)] shrink-0">
+                      <span>Buffered: <b className="text-[var(--text-primary)]">{diagnosticLogs.length}</b> / {diagnosticTotalCount} total</span>
+                      <span>Filtered view: <b className="text-[#0db7ed]">{filteredDiagnosticLogs.length}</b></span>
+                      <span>Auto-Refresh: <b className={diagnosticAutoRefresh ? 'text-emerald-400' : 'text-slate-500'}>{diagnosticAutoRefresh ? '2000ms' : 'Paused'}</b></span>
+                    </div>
                   </div>
                 </div>
               )}

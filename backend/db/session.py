@@ -28,11 +28,15 @@ AsyncSessionLocal = sessionmaker(
 
 async def init_db():
     try:
-        # Setup vector extension if needed
-        async with engine.begin() as conn:
-            from sqlalchemy import text
-            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            # In a real app we would call base.metadata.create_all(conn) here
+        url = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+        import asyncpg
+        import asyncio
+        conn = await asyncio.wait_for(asyncpg.connect(url), timeout=3.0)
+        try:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        finally:
+            await conn.close()
+        db_logger.info("Database initialized successfully (vector extension verified)")
     except Exception as e:
         db_logger.warning(f"Database initialization deferred (DB unreachable): {e}")
 

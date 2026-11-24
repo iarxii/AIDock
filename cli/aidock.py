@@ -919,6 +919,25 @@ def chat(session):
                     except Exception as e:
                         console.print(f"[red]Error loading skill: {e}[/]")
                         continue
+                elif cmd in ("/logs", "/diagnostics"):
+                    backend_url = get_service_url("backend", 8080) or "http://localhost:8080"
+                    try:
+                        r = requests.get(f"{backend_url}/logs?limit=30", timeout=3)
+                        if r.status_code == 200:
+                            data = r.json()
+                            entries = data.get("logs", [])
+                            console.print(f"[bold cyan]AIDock Live Diagnostic Logs (last {len(entries)}):[/]")
+                            for e in entries:
+                                lvl = e.get("level", "INFO")
+                                color = "red" if lvl == "ERROR" else "yellow" if lvl in ("WARN", "WARNING") else "cyan" if lvl == "INFO" else "white"
+                                console.print(f"[{color}][{e.get('timestamp')}] [{lvl:<5}] [{e.get('name')}][/{color}] {e.get('message')}")
+                                if e.get("exc_info"):
+                                    console.print(f"[dim red]{e.get('exc_info').strip()}[/dim red]")
+                        else:
+                            subprocess.run(["docker", "logs", "--tail", "25", "aidock_backend"])
+                    except Exception:
+                        subprocess.run(["docker", "logs", "--tail", "25", "aidock_backend"])
+                    continue
                 elif cmd == "/help":
                     console.print("[bold cyan]Slash Commands:[/]")
                     console.print("  /provider <name> - Show or set active CodexSpace provider (local, gemini, groq, openrouter)")
@@ -928,6 +947,7 @@ def chat(session):
                     console.print("  /skills          - List all available situational agent skills")
                     console.print("  /skill <name> [inst] - Invoke a specific skill with optional instructions")
                     console.print("  /files           - List files in current workspace session")
+                    console.print("  /logs            - View real-time diagnostic and inference logs")
                     console.print("  /clear           - Clear the screen")
                     console.print("  /exit            - Exit the interactive chat")
                     continue
@@ -1031,6 +1051,42 @@ def status(session):
         console.print(f"Workspace Files count: [yellow]{len(files_list)}[/]")
     except Exception:
         pass
+
+@cli.command(name="logs")
+@click.option("--tail", "-n", default=50, help="Number of log entries to display (default: 50)")
+@click.option("--level", "-l", default="ALL", help="Filter by log level: ALL, ERROR, WARN, INFO, DEBUG")
+@click.option("--search", "-s", default="", help="Filter log messages by keyword")
+@click.option("--backend", is_flag=True, help="Fetch raw docker logs directly from aidock_backend container")
+def logs_cmd(tail, level, search, backend):
+    """Fetch and display real-time diagnostics and agent debugging logs."""
+    if backend:
+        subprocess.run(["docker", "logs", "--tail", str(tail), "aidock_backend"])
+        return
+
+    backend_url = get_service_url("backend", 8080) or "http://localhost:8080"
+    try:
+        import urllib.parse
+        url = f"{backend_url}/logs?limit={tail}&level={level}&search={urllib.parse.quote(search)}"
+        r = requests.get(url, timeout=4)
+        if r.status_code == 200:
+            data = r.json()
+            entries = data.get("logs", [])
+            if not entries:
+                console.print(f"[yellow]No logs found matching filter (level={level}, search='{search}').[/]")
+                return
+            console.print(f"[bold cyan]AIDock Live Diagnostic Logs ({len(entries)} entries):[/]")
+            for entry in entries:
+                lvl = entry.get("level", "INFO")
+                color = "red" if lvl == "ERROR" else "yellow" if lvl in ("WARN", "WARNING") else "cyan" if lvl == "INFO" else "white"
+                console.print(f"[{color}][{entry.get('timestamp')}] [{lvl:<5}] [{entry.get('name')}][/{color}] {entry.get('message')}")
+                if entry.get("exc_info"):
+                    console.print(f"[dim red]{entry.get('exc_info').strip()}[/dim red]")
+        else:
+            console.print(f"[yellow]Backend returned HTTP {r.status_code}, falling back to container logs...[/]")
+            subprocess.run(["docker", "logs", "--tail", str(tail), "aidock_backend"])
+    except Exception as e:
+        console.print(f"[dim yellow]Backend API unreachable ({e}), falling back to container logs...[/]")
+        subprocess.run(["docker", "logs", "--tail", str(tail), "aidock_backend"])
 
 def find_pi_binary() -> Path:
     env_bin = os.getenv("PI_CLI_PATH")
@@ -1137,6 +1193,7 @@ def interactive_menu(ctx):
                 questionary.Choice("Pi-CLI Coding Agent (agent / pi)  - Launch standalone Pi-CLI binary", value="agent"),
 
                 questionary.Separator("── SETUP & MAINTENANCE ────────────────────────"),
+                questionary.Choice("Live Diagnostics Logs (logs)     - Stream realtime backend & inference logs", value="logs"),
                 questionary.Choice("Setup Workspace (setup)           - Interactive workspace & profile setup", value="setup"),
                 questionary.Choice("Prune Cache (prune)               - Remove unused Docker images & cache", value="prune"),
                 questionary.Choice("Exit                              - Exit AIDock CLI", value="exit"),
@@ -1162,6 +1219,8 @@ def interactive_menu(ctx):
                     ctx.invoke(reload)
                 elif action == "status":
                     ctx.invoke(status)
+                elif action == "logs":
+                    ctx.invoke(logs_cmd)
                 elif action == "models":
                     ctx.invoke(models_cmd)
                 elif action == "chat":
