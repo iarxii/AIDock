@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { X, MessageSquare, Clock, Plus } from 'lucide-react';
+import { X, MessageSquare, Clock, Plus, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import routeMap from '../route_map.json';
 
 interface Session {
@@ -35,6 +35,11 @@ export default function SessionHistoryPanel({
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [modifyMenuKey, setModifyMenuKey] = useState<string | null>(null);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [draftTitle, setDraftTitle] = useState('');
+
+  const sessionKey = (s: Session) => s.session_id || String(s.id);
 
   const getBackendUrl = (endpoint: string) => {
     if (isCloudMode()) {
@@ -79,6 +84,58 @@ export default function SessionHistoryPanel({
     const newSessionId = `session_${Date.now()}`;
     onSelectSession(newSessionId);
     onClose();
+  };
+
+  const renameSession = async (session: Session) => {
+    const title = draftTitle.trim();
+    setEditingKey(null);
+    if (!title || title === session.title) return;
+    try {
+      if (isCloudMode()) {
+        const res = await fetch(`${routeMap.backend_url}/api/conversations/${session.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', ...cloudAuthHeaders() },
+          body: JSON.stringify({ title }),
+        });
+        if (!res.ok) throw new Error(`Rename failed: ${res.status}`);
+      } else {
+        const res = await fetch(getBackendUrl(`sessions/${session.session_id}`), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title }),
+        });
+        if (!res.ok) throw new Error(`Rename failed: ${res.status}`);
+      }
+      setSessions((prev) => prev.map((s) => (sessionKey(s) === sessionKey(session) ? { ...s, title } : s)));
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const deleteSession = async (session: Session) => {
+    const key = sessionKey(session);
+    setModifyMenuKey(null);
+    if (!window.confirm(`Delete "${session.title || key}"? This cannot be undone.`)) return;
+    try {
+      if (isCloudMode()) {
+        const res = await fetch(`${routeMap.backend_url}/api/conversations/${session.id}`, {
+          method: 'DELETE',
+          headers: cloudAuthHeaders(),
+        });
+        if (!res.ok) throw new Error(`Delete failed: ${res.status}`);
+      } else {
+        const res = await fetch(getBackendUrl(`sessions/${session.session_id}`), { method: 'DELETE' });
+        if (!res.ok) throw new Error(`Delete failed: ${res.status}`);
+      }
+      const remaining = sessions.filter((s) => sessionKey(s) !== key);
+      setSessions(remaining);
+      if (activeSessionId === key || activeSessionId === String(session.id)) {
+        onSelectSession(remaining[0] ? sessionKey(remaining[0]) : `session_${Date.now()}`);
+        onClose();
+      }
+    } catch (err: any) {
+      setError(err.message);
+    }
   };
 
   const formatDate = (dateString: string) => {
@@ -136,10 +193,12 @@ export default function SessionHistoryPanel({
           ) : (
             sessions.map((session) => {
               const isActive = activeSessionId === session.session_id || activeSessionId === String(session.id);
+              const key = sessionKey(session);
               return (
+                <div key={session.id || session.session_id} className="relative">
                 <button
-                  key={session.id || session.session_id}
                   onClick={() => {
+                    if (editingKey === key) return;
                     onSelectSession(session.session_id || String(session.id));
                     onClose();
                   }}
@@ -154,11 +213,26 @@ export default function SessionHistoryPanel({
                       isActive ? 'text-[#0db7ed]' : 'text-[var(--text-muted)]'
                     }`} />
                     <div className="flex-1 min-w-0">
-                      <p className={`text-xs font-semibold truncate ${
-                        isActive ? 'text-[#008bb9] dark:text-[#0db7ed]' : 'text-[var(--text-primary)]'
-                      }`}>
-                        {session.title || session.session_id}
-                      </p>
+                      {editingKey === key ? (
+                        <input
+                          autoFocus
+                          value={draftTitle}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setDraftTitle(e.target.value)}
+                          onBlur={() => void renameSession(session)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') e.currentTarget.blur();
+                            if (e.key === 'Escape') setEditingKey(null);
+                          }}
+                          className="w-full bg-white/70 dark:bg-black/20 border border-[#0db7ed]/50 rounded px-1.5 py-0.5 text-xs font-semibold text-[var(--text-primary)] focus:outline-none"
+                        />
+                      ) : (
+                        <p className={`text-xs font-semibold truncate ${
+                          isActive ? 'text-[#008bb9] dark:text-[#0db7ed]' : 'text-[var(--text-primary)]'
+                        }`}>
+                          {session.title || session.session_id}
+                        </p>
+                      )}
                       <p className="text-[10px] text-[var(--text-muted)] mt-1 font-medium flex items-center justify-between">
                         {formatDate(session.updated_at || session.created_at)}
                         {session.space_type && (
@@ -168,8 +242,38 @@ export default function SessionHistoryPanel({
                         )}
                       </p>
                     </div>
+                    {editingKey !== key && (
+                      <span
+                        role="button"
+                        title="Modify session"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setModifyMenuKey(modifyMenuKey === key ? null : key);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 p-0.5 shrink-0 text-[var(--text-muted)] hover:text-[#0db7ed] transition-opacity"
+                      >
+                        <MoreHorizontal className="w-4 h-4" />
+                      </span>
+                    )}
                   </div>
                 </button>
+                {modifyMenuKey === key && (
+                  <div className="absolute right-2 top-full z-20 mt-1 w-40 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] shadow-xl py-1">
+                    <button
+                      onClick={() => { setModifyMenuKey(null); setDraftTitle(session.title || ''); setEditingKey(key); }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                    >
+                      <Pencil className="w-3.5 h-3.5" /> Rename
+                    </button>
+                    <button
+                      onClick={() => void deleteSession(session)}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete
+                    </button>
+                  </div>
+                )}
+                </div>
               );
             })
           )}

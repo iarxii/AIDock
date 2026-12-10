@@ -2,6 +2,7 @@ import os
 import asyncio
 import logging
 from pathlib import Path
+import shutil
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, UploadFile, File, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -448,6 +449,49 @@ async def get_local_session_messages(session_id: str):
             return json.load(f)
     except Exception:
         return {"messages": []}
+
+def _resolve_local_session_dir(session_id: str) -> Path:
+    """Resolve a client-generated local session dir under /workspace (traversal-safe)."""
+    if not session_id.startswith("session_") or "/" in session_id or "\\" in session_id or ".." in session_id:
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+    base = Path("/workspace").resolve()
+    target = (base / session_id).resolve()
+    if target.parent != base:
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+    return target
+
+class SessionRenameRequest(BaseModel):
+    title: str
+
+@app.put("/sessions/{session_id}")
+async def rename_local_session(session_id: str, payload: SessionRenameRequest):
+    """Rename a local session by updating its metadata.json title."""
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title cannot be empty")
+    target = _resolve_local_session_dir(session_id)
+    if not target.is_dir():
+        raise HTTPException(status_code=404, detail="Session not found")
+    meta_path = target / "metadata.json"
+    meta = {}
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    meta["title"] = title
+    meta.setdefault("created_at", datetime.utcnow().isoformat())
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    return {"session_id": session_id, "title": title}
+
+@app.delete("/sessions/{session_id}")
+async def delete_local_session(session_id: str):
+    """Delete a local session directory (workspace files + history)."""
+    target = _resolve_local_session_dir(session_id)
+    if not target.is_dir():
+        raise HTTPException(status_code=404, detail="Session not found")
+    shutil.rmtree(target)
+    return {"deleted": session_id}
 
 @app.post("/export")
 async def export_endpoint(request: ExportRequest):
